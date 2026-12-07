@@ -182,14 +182,5 @@ class SAC:
     # ---------------------------------------------------------------- one update, in the order of the slide
 
     def _sac_step(self, state, batch, key):
-        s, a, r, s2, d = batch
-        k1, k2 = jax.random.split(key)
-        target = self.soft_target_c51 if self.cfg.distributional else self.soft_target
-        y = jax.lax.stop_gradient(target(state, r, s2, d, k1))       # soft target (constant)
-        state, critic_loss = self.evaluate(state, s, a, y)           # evaluate
-        state, objective, log_pi = self.improve(state, s, k2)        # reparameterize + improve
-        state = self.tune_temperature(state, log_pi)                 # (not on the slide)
-        state = self.slow_copy(state)                                # slow copy
-        info = {"critic_loss": critic_loss, "objective": objective, "alpha": jnp.exp(state["log_alpha"]),
-                "entropy": -jnp.mean(log_pi)}
-        return state, info
+        return ValueError("not implemented")
+        # return state, info

@@ -138,25 +138,4 @@ class PPO:
     # ---------------------------------------------------------------- one iteration, in the order of the slide
 
     def _ppo_iteration(self, state, env_state, key):
-        c = self.cfg
-        k1, k2 = jax.random.split(key)
-        env_state, traj, last_v = self.collect(state, env_state, k1)                 # collect
-        A, V_hat = self.gae(traj, last_v)                                             # evaluate
-        data = {"s": traj["s"], "u": traj["u"], "logp": traj["logp"], "A": A, "V_hat": V_hat}
-        data = tree_map(lambda x: x.reshape((-1,) + x.shape[2:]), data)               # (T B, ...)
-        n = data["A"].shape[0]
-        size = n // c.minibatches
-
-        def epoch(state, k):                                                          # K epochs
-            idx = jax.random.permutation(k, n)[: size * c.minibatches].reshape(c.minibatches, size)
-
-            def minibatch(state, i):
-                mb = tree_map(lambda x: x[i], data)
-                state, info = self.improve(state, mb)                                 # improve
-                state, value_loss = self.critic(state, mb)                            # critic
-                return state, {**info, "value_loss": value_loss}
-            return jax.lax.scan(minibatch, state, idx)
-
-        state, infos = jax.lax.scan(epoch, state, jax.random.split(k2, c.epochs))
-        info = {**tree_map(lambda x: x[-1, -1], infos), "std": jnp.mean(jnp.exp(state["actor"]["log_std"]))}
-        return state, env_state, {"r": traj["r"], "d": traj["d"]}, info               # discard the data
+        return ValueError("not implemented")
