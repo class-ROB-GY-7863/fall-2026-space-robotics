@@ -1,96 +1,105 @@
-# Lecture 12: SAC and FastSAC on the Lecture 3 Systems
+# Lecture 12: SAC, FastSAC, and PPO on the Lecture 3 Systems
 
-Four files:
+You write the five functions that are the core of SAC and PPO. Everything else is given.
+The code is in the same order as the algorithms on the slides: each line of an algorithm is one function.
 
-- `systems_rl.py`: connects the Lecture 3 `System` class to RL. Imports `System`, `DoubleIntegrator`, and `LQR` from `../lecture3` (Lecture 3 does not change), adds the 1D rocket landing (Lecture 10) as a `System`, and `SystemEnv`, which turns a system into a batched RL environment.
-- `sac.py`: Soft Actor-Critic in JAX, with the switches that make it FastSAC. Also the replay buffer.
-- `run.py`: trains SAC, FastSAC, or both on a system, compares with LQR, prints the results, and saves the plot.
-- `README.md`: this file.
+## Setup and workflow
 
-## Setup and run
+From the repository root (once): `uv add jax`. Then, in this folder:
 
-From the repository root (once): `uv add jax`. Then:
+1. Write the five TODO functions (table below). Each docstring gives the formula, the shapes, and the functions to use.
+2. Check them: `uv run python test_student.py`. Each function prints `PASS`, `FAIL` (with the reason), or `TODO`.
+3. Train:
 
 ```bash
-cd lecture12
-uv run python run.py --system landing --preset both
-uv run python run.py --system double_integrator --preset both     # compare with the Lecture 3 LQR
-uv run python run.py --system landing --preset both --convex      # |u| <= rho2 instead of rho1 <= |u| <= rho2
+uv run python run.py --system double_integrator --preset all   # SAC, FastSAC, PPO, and the Lecture 3 LQR
+uv run python run.py --system landing --preset all
 ```
 
-Options: `--system`, `--preset` (`sac`, `fastsac`, `both`), `--steps` (environment steps), `--convex`, `--seed`, `--no_show`.
-The figure is saved to `outs/<datetime>_<system>_<preset>.png`. Top row: the return from `x0` against
-environment steps and against wall-clock time, and the controls. Bottom row: `system.render` for each method.
+Options: `--system` (`landing`, `double_integrator`), `--preset` (`sac`, `fastsac`, `ppo`, `both` = SAC and FastSAC, `all`),
+`--steps` (environment steps), `--convex` (landing: `|u| <= rho2`), `--seed`, `--no_show`.
+The figure is saved to `outs/<datetime>_<system>_<preset>.png`.
 
-## From `System` to an RL environment
+## What you write
 
-`SystemEnv(system)` uses the Lecture 3 attributes (`n`, `m`, `dt`, `steps`, `x0`, `x_ref`, `Q`, `R`, `render`)
-plus these, which each RL system adds:
+| File | Function | Slide line |
+|---|---|---|
+| `sac.py` | `reparameterize` | `a~ = tanh(mu_theta(s) + sigma_theta(s) eps)`, and `log pi_theta(a~|s)` |
+| `sac.py` | `soft_target` | `y = r + gamma (1 - d) (agg_j Q_wbar_j(s', a') - alpha log pi_theta(a'|s'))` |
+| `sac.py` | `improve_objective` | `agg_j Q_w_j(s, a~) - alpha log pi_theta(a~|s)` (the expression in `theta <- theta + eta grad (...)`) |
+| `ppo.py` | `gae` | `delta_k`, `A_k = delta_k + gamma lambda (1 - d_k) A_{k+1}`, `Vhat_k = A_k + V_w(s_k)` |
+| `ppo.py` | `clip_objective` | `L^CLIP = mean min(rho A, clip(rho, 1 - eps, 1 + eps) A)` |
 
-| Attribute | Dimension | Meaning | Default |
-|---|---|---|---|
-| `dynamics_batch(x, u)` | `(B, n), (B, m) -> (B, n)` | the same dynamics, in `jax.numpy`, for B states at once | required |
-| `u_max` | `(m,)` | action `a` in `[-1, 1]^m` is scaled to `u = u_max a` | required |
-| `x0_std` | `(n,)` | initial state `x0 + x0_std * noise` | 0 |
-| `obs_scale` | `(n,)` | observation `(x - x_ref) / obs_scale` | 1 |
-| `return_min` | scalar | smallest return, for the C51 atoms | -100 |
-| `reward_batch(x, u, x2, done)` | `(B,)` | reward | `-dt (e' Q e + u' R u)`, the LQR cost |
-| `action_to_u(a)` | `(B, m)` | action to control | `u_max a` |
-| `lqr_baseline` | bool | compare with the Lecture 3 LQR | `True` |
+You write only the loss or the objective. The gradient steps `w <- w - eta grad (...)` and `theta <- theta + eta grad (...)`
+are `descend` and `ascend` in `common.py` (one Adam step each).
 
-The environment state is `(x, k)`, shape `(B, n + 1)`. The observation adds `k / N`, so the fixed horizon `N = steps` is Markov.
+## The algorithms in the code
+
+SAC, one update (`SAC._sac_step`):
+
+    y     = soft_target(...)        soft target, held constant           (TODO)
+    w_j   <- evaluate(...)          w_j - eta grad (Q_w_j(s, a) - y)^2    (given)
+    a~    = reparameterize(...)     inside improve_objective              (TODO)
+    theta <- improve(...)           theta + eta grad improve_objective    (TODO: improve_objective)
+    alpha <- tune_temperature(...)  not on the slide                      (given)
+    wbar  <- slow_copy(...)         tau w + (1 - tau) wbar                (given)
+
+PPO, one iteration (`PPO._ppo_iteration`):
+
+    collect(...)                    run pi_old for T steps in N environments   (given)
+    A, Vhat = gae(...)              evaluate                                   (TODO)
+    K epochs, each minibatch:
+        theta <- improve(...)       theta + eta grad L^CLIP                    (TODO: clip_objective)
+        w     <- critic(...)        w - eta grad (V_w(s) - Vhat)^2             (given)
+    discard the data
+
+Not on the slides, given in the code: the tanh squash and its `log pi` correction (in the docstring of `reparameterize`),
+the temperature tuning, the FastSAC critic (C51 and layer normalization), the advantage normalization and the
+gradient clipping in PPO.
+
+## Files
+
+| File | Contents |
+|---|---|
+| `sac.py` | SAC and FastSAC: 3 TODOs |
+| `ppo.py` | PPO: 2 TODOs |
+| `common.py` | networks, Adam, `descend` and `ascend`, replay buffer (given) |
+| `systems_rl.py` | the Lecture 3 systems as RL environments (`SystemEnv`), the landing problem, `rollout`, the LQR baseline (given) |
+| `run.py` | training loops, printout, plots (given) |
+| `test_student.py` | checks for the 5 TODOs (given) |
+
+## Systems
+
+`SystemEnv(system)` turns a Lecture 3 `System` into a batched environment: `B` environments at once, state `(x, k)`,
+observation `((x - x_ref) / obs_scale, k / N)`, action `a` in `[-1, 1]^m`, scaled to `u = u_max a`.
+By default the reward is the LQR cost `-dt (e' Q e + u' R u)`.
 
 | System | `n`, `m` | Reward | Baseline |
 |---|---|---|---|
-| `landing` | 2, 1 | fuel `-|u| dt`, crash and terminal penalties; thrust set `rho1 <= |u| <= rho2` | convex optimum, Lecture 10 (fuel 5.27) |
-| `double_integrator` | 4, 2 | LQR cost, `|u_i| <= 5` | Lecture 3 LQR (the optimal policy for this cost, if `u` does not saturate) |
+| `landing` | 2, 1 | fuel `-|u| dt`, crash and terminal penalties; thrust set `rho1 <= |u| <= rho2` (not convex) | convex optimum, Lecture 10 (fuel 5.27) |
+| `double_integrator` | 4, 2 | LQR cost, `|u_i| <= 5`; the episode ends if the state leaves `|p| <= 10`, `|v| <= 5` | Lecture 3 LQR |
 
-To add a Lecture 3 system: subclass it, then add `dynamics_batch` and `u_max` (see `DoubleIntegratorRL`), and add it to `SYSTEMS`.
-
-Note: `systems_rl.py` imports from `lecture3/systems` without running `lecture3/systems/__init__.py`,
-because that file imports the spacecraft systems, which are not in git (`.gitignore`).
-
-## SAC (same notation as the slides)
-
-    actor     pi_theta(a|s) = N(a | mu_theta(s), diag(sigma_theta(s)^2)), then a = tanh(.)
-    critics   Q_{w_1}, Q_{w_2};  target critics Q_{wbar_1}, Q_{wbar_2}
-
-    y     = r + gamma (1 - d) (agg_j Q_{wbar_j}(s', a') - alpha log pi_theta(a'|s')),   a' ~ pi_theta(.|s')
-    w_j   <- w_j - eta grad (Q_{w_j}(s, a) - y)^2                                       evaluate
-    a~    = tanh(mu_theta(s) + sigma_theta(s) eps),  eps ~ N(0, I)                       reparameterize
-    theta <- theta + eta grad (agg_j Q_{w_j}(s, a~) - alpha log pi_theta(a~|s))         improve
-    wbar  <- tau w + (1 - tau) wbar                                                      slow copy
-
-| Function in `sac.py` | Slide line |
-|---|---|
-| `SAC.sample` | reparameterization, `log pi` with the tanh correction |
-| `SAC.critic_loss` | evaluate (soft target `y`) |
-| `SAC.actor_loss` | improve |
-| `SAC.alpha_loss` | temperature tuning |
-| `SAC._update` | one full SAC update |
-| `make_train` (`run.py`) | `updates` SAC updates per environment step |
+To add a Lecture 3 system: subclass it, add `dynamics_batch` (the same dynamics in `jax.numpy`, for `B` states) and
+`u_max`, then add it to `SYSTEMS` in `systems_rl.py`. See `DoubleIntegratorRL`.
 
 ## SAC vs FastSAC
 
-The two presets in `run.py` run the same code. Only these settings change:
+The two presets run the same code. Only these settings change (`PRESETS` in `run.py`):
 
-| Setting | `sac` | `fastsac` | What it does |
-|---|---|---|---|
-| `n_envs` | 1 | 512 | environments stepped at the same time |
-| `batch` | 256 | 4096 | samples per gradient step |
-| `updates` | 1 | 4 | gradient steps per environment step |
-| `twin` | `min` | `mean` | how to combine the two critics |
-| `distributional` | `False` | `True` | C51 critic: 51 atoms, cross-entropy loss (`SAC.project`) |
-| `layernorm` | `False` | `True` | layer normalization in the hidden layers |
-| `alpha0`, target entropy | 0.1, `-m` | 0.001, `-m/2` | temperature |
-| `log_std_max` | 2 | 0 | maximum pre-tanh standard deviation 1 |
-| `beta2`, `weight_decay` | 0.999, 0 | 0.95, 0.001 | AdamW |
+| Setting | `sac` | `fastsac` |
+|---|---|---|
+| environments at once | 1 | 512 |
+| batch | 256 | 4096 |
+| gradient steps per environment step | 1 | 4 |
+| `agg_j` of the two critics | min | mean |
+| critic | scalar | C51 (51 atoms) + layer normalization |
 
 ## Exercises
 
-1. Run `--system double_integrator --preset both`. How close does SAC get to LQR? LQR is optimal here: why use RL at all?
-2. Run `--system landing --preset both`. Which is faster in environment steps? In wall-clock time? Why?
-3. Change one FastSAC setting at a time back to its SAC value (for example `twin="min"`). Which ones matter?
-4. Landing: compare the fuel with the convex optimum (5.27). Does the policy land? Change `w_terminal`.
-5. Landing with `--convex`: does the policy still use the minimum thrust `rho1` in the middle of the descent?
-6. Add another Lecture 3 system (for example the unicycle) to `SYSTEMS`.
+1. Double integrator: how close do SAC, FastSAC, and PPO get to LQR? LQR is optimal here: why use RL at all?
+2. Which method is fastest in environment steps? In wall-clock time? Why?
+3. Change one FastSAC setting at a time back to its SAC value. Which ones matter?
+4. Set `x_max = None` in `DoubleIntegratorRL`. What happens to SAC? To FastSAC? Why does the C51 critic help?
+5. Landing: compare the fuel with the convex optimum (5.27). With `--convex`, does the policy still use `rho1`?
+6. PPO: change `horizon`, `epochs`, and `clip`, and watch `kl` in the printout.
+7. Optional: write the C51 target yourself (`soft_target_c51`).

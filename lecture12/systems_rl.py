@@ -25,7 +25,15 @@ import jax.numpy as jnp
 import numpy as np
 
 # --- import from lecture3 without running lecture3/systems/__init__.py (it imports files that are not in git)
-LECTURE3 = Path(__file__).resolve().parents[1] / "lecture3"
+def _find_lecture3():
+    """The lecture3 folder in this file's folder or in any folder above it."""
+    for p in Path(__file__).resolve().parents:
+        if (p / "lecture3" / "systems" / "system.py").exists():
+            return p / "lecture3"
+    raise FileNotFoundError("lecture3 not found: keep this folder inside the course repository")
+
+
+LECTURE3 = _find_lecture3()
 sys.path.insert(0, str(LECTURE3))
 if "systems" not in sys.modules:
     _pkg = types.ModuleType("systems")

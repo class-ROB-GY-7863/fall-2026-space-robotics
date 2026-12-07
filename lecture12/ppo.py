@@ -1,15 +1,19 @@
-"""Proximal Policy Optimization in JAX (Lecture 12 slides). Uses the networks and Adam from sac.py.
+"""Proximal Policy Optimization in JAX, written in the order of the algorithm on the slide.
 
-PPO is conservative policy iteration, on-policy:
-    collect    run pi_old = pi_theta for T steps in N environments (all at once)          (B = N)
-    evaluate   GAE:  delta_k = r_k + gamma (1 - d_k) V_w(s_{k+1}) - V_w(s_k)
-                     A_k = delta_k + gamma lambda (1 - d_k) A_{k+1},   target Vhat_k = A_k + V_w(s_k)
-    improve    K epochs of minibatch steps on
-                     L(theta) = E[ min(rho A, clip(rho, 1 - eps, 1 + eps) A) ],   rho = pi_theta(a|s) / pi_old(a|s)
-               and the critic loss (V_w(s_k) - Vhat_k)^2. Then discard the data.
+Algorithm (slide), one iteration:
+    pi_old <- pi_theta, run T steps in N environments                                   collect
+    delta_k = r_k + gamma (1 - d_k) V_w(s_{k+1}) - V_w(s_k)
+    A_k     = delta_k + gamma lambda (1 - d_k) A_{k+1},   Vhat_k = A_k + V_w(s_k)       gae (evaluate)
+    K epochs, each minibatch:
+        theta <- theta + eta grad L^CLIP(theta)                                         improve
+            L^CLIP = mean_k min(rho_k A_k, clip(rho_k, 1 - eps, 1 + eps) A_k),  rho_k = pi_theta(u_k|s_k) / pi_old(u_k|s_k)
+        w     <- w - eta grad (V_w(s_k) - Vhat_k)^2                                     critic
+    discard the data
 
-Actor: pi_theta(u|s) = N(u | mu_theta(s), diag(sigma^2)), with sigma a learned vector (not a function of s).
-The environment gets a = clip(u, -1, 1). No reparameterization: the gradient of rho is the score function.
+Not on the slide (given): advantage normalization in each minibatch, gradient clipping, the entropy bonus.
+
+Actor: pi_theta(u|s) = N(u | mu_theta(s), diag(sigma^2)), sigma a learned vector (not a function of s).
+The environment gets a = clip(u, -1, 1). The gradient of rho is the score function (no reparameterization).
 """
 
 from dataclasses import dataclass
@@ -17,9 +21,7 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 
-from sac import adam_init, adam_step, mlp_apply, mlp_init
-
-tree_map = jax.tree_util.tree_map
+from common import adam_init, ascend, descend, mlp_apply, mlp_init, tree_map
 
 
 @dataclass(frozen=True)
@@ -33,114 +35,128 @@ class PPOConfig:
     gamma: float = 0.99        # discount
     gae_lambda: float = 0.95   # GAE lambda: 0 = TD, 1 = Monte Carlo
     clip: float = 0.2          # epsilon
-    vf_coef: float = 0.5       # weight of the critic loss
-    ent_coef: float = 0.0      # weight of the entropy bonus
+    ent_coef: float = 0.0      # weight of the entropy bonus (not on the slide)
     lr: float = 3e-4           # step size eta (Adam)
     max_grad_norm: float = 0.5
     log_std0: float = 0.0      # initial log sigma
 
 
-def clip_by_global_norm(grads, max_norm):
-    norm = jnp.sqrt(sum(jnp.sum(g ** 2) for g in jax.tree_util.tree_leaves(grads)))
-    return tree_map(lambda g: g * jnp.minimum(1.0, max_norm / (norm + 1e-8)), grads)
-
-
 class PPO:
     def __init__(self, cfg: PPOConfig, env):
         self.cfg, self.env = cfg, env
-        self.collect = jax.jit(self._collect)
-        self.update = jax.jit(self._update)
+        self.ppo_iteration = jax.jit(self._ppo_iteration)
         self.act = jax.jit(self._act, static_argnames="deterministic")
 
     def init(self, key):
-        """-> train state: params (actor mu, log sigma, critic V) and the Adam state."""
+        """-> train state: actor theta = (mu network, log sigma), critic w, and their Adam states."""
         c = self.cfg
         ka, kv = jax.random.split(key)
-        actor = mlp_init(ka, [c.obs_dim, c.hidden, c.hidden, c.act_dim], False)
-        actor[-1]["W"] = 0.01 * actor[-1]["W"]                              # start near mu = 0
-        critic = mlp_init(kv, [c.obs_dim, c.hidden, c.hidden, 1], False)
-        params = {"actor": actor, "log_std": jnp.full(c.act_dim, c.log_std0, dtype=jnp.float32), "critic": critic}
-        return {"params": params, "opt": adam_init(params)}
+        mu = mlp_init(ka, [c.obs_dim, c.hidden, c.hidden, c.act_dim])
+        mu[-1]["W"] = 0.01 * mu[-1]["W"]                                     # start near mu = 0
+        actor = {"mu": mu, "log_std": jnp.full(c.act_dim, c.log_std0, dtype=jnp.float32)}
+        critic = mlp_init(kv, [c.obs_dim, c.hidden, c.hidden, 1])
+        return {"actor": actor, "critic": critic, "opt_actor": adam_init(actor), "opt_critic": adam_init(critic)}
 
-    # --- policy and value
-    def log_prob(self, params, obs, u):
-        """log N(u | mu_theta(s), diag(sigma^2)). obs (B, obs_dim), u (B, m) -> (B,)."""
-        mu, log_std = mlp_apply(params["actor"], obs), params["log_std"]
+    # ---------------------------------------------------------------- networks (given)
+
+    def log_prob(self, actor, s, u):
+        """log pi_theta(u|s) = log N(u | mu_theta(s), diag(sigma^2)).  s (B, obs_dim), u (B, m) -> (B,)."""
+        mu, log_std = mlp_apply(actor["mu"], s), actor["log_std"]
         return jnp.sum(-0.5 * ((u - mu) / jnp.exp(log_std)) ** 2 - log_std - 0.5 * jnp.log(2 * jnp.pi), axis=-1)
 
-    def value(self, params, obs):
+    def value(self, critic, s):
         """V_w(s): (B, obs_dim) -> (B,)."""
-        return mlp_apply(params["critic"], obs)[:, 0]
+        return mlp_apply(critic, s)[:, 0]
 
-    def _act(self, params, obs, key, deterministic=False):
+    def _act(self, actor, s, key, deterministic=False):
         """-> u (B, m): a sample of pi_theta, or mu clipped to [-1, 1] if deterministic."""
-        mu = mlp_apply(params["actor"], obs)
+        mu = mlp_apply(actor["mu"], s)
         if deterministic:
             return jnp.clip(mu, -1.0, 1.0)
-        return mu + jnp.exp(params["log_std"]) * jax.random.normal(key, mu.shape)
+        return mu + jnp.exp(actor["log_std"]) * jax.random.normal(key, mu.shape)
 
-    # --- collect
-    def _collect(self, params, env_state, key):
-        """Run pi_theta for T steps in all B environments, with auto-reset.
-        -> new env state, trajectory {obs (T, B, obs_dim), u (T, B, m), logp, v, r, d (T, B)}, V(s_T) (B,)."""
+    # ---------------------------------------------------------------- algorithm lines
+
+    def collect(self, state, env_state, key):
+        """Run pi_old = pi_theta for T steps in all B environments, with auto-reset (given).
+        -> new env state, trajectory {s (T, B, obs_dim), u (T, B, m), logp, v, r, d: (T, B)}, V_w(s_T): (B,)."""
+        actor, critic = state["actor"], state["critic"]
+
         def body(env_state, k):
             k1, k2 = jax.random.split(k)
-            obs = self.env.obs(env_state)
-            u = self._act(params, obs, k1)
+            s = self.env.obs(env_state)
+            u = self._act(actor, s, k1)
             env_state2, r, d = self.env.step(env_state, jnp.clip(u, -1.0, 1.0))
-            env_state2 = jnp.where(d[:, None], self.env.reset(k2, obs.shape[0]), env_state2)
-            out = {"obs": obs, "u": u, "logp": self.log_prob(params, obs, u), "v": self.value(params, obs),
+            env_state2 = jnp.where(d[:, None], self.env.reset(k2, s.shape[0]), env_state2)
+            out = {"s": s, "u": u, "logp": self.log_prob(actor, s, u), "v": self.value(critic, s),
                    "r": r, "d": d.astype(jnp.float32)}
             return env_state2, out
         env_state, traj = jax.lax.scan(body, env_state, jax.random.split(key, self.cfg.horizon))
-        return env_state, traj, self.value(params, self.env.obs(env_state))
+        return env_state, traj, self.value(critic, self.env.obs(env_state))
 
-    # --- evaluate
     def gae(self, traj, last_v):
-        """-> advantages A (T, B), value targets Vhat = A + V (T, B). (1 - d) stops at the end of each episode."""
-        c = self.cfg
-        v_next = jnp.concatenate([traj["v"][1:], last_v[None]], axis=0)              # V(s_{k+1})
-        delta = traj["r"] + c.gamma * (1 - traj["d"]) * v_next - traj["v"]
+        """Evaluate: delta_k = r_k + gamma (1 - d_k) V(s_{k+1}) - V(s_k),
+                     A_k = delta_k + gamma lambda (1 - d_k) A_{k+1}  (A_T = 0),   Vhat_k = A_k + V(s_k).
 
-        def body(a_next, x):
-            delta_k, d_k = x
-            a = delta_k + c.gamma * c.gae_lambda * (1 - d_k) * a_next
-            return a, a
-        _, adv = jax.lax.scan(body, jnp.zeros_like(last_v), (delta, traj["d"]), reverse=True)
-        return adv, adv + traj["v"]
-
-    # --- improve
-    def loss(self, params, mb):
+        traj["r"], traj["d"], traj["v"]: (T, B);  last_v = V(s_T): (B,)  ->  A (T, B), Vhat (T, B).
+        V(s_{k+1}) is traj["v"][k + 1] for k < T - 1, and last_v for k = T - 1.
+        The recursion goes backward in k: a Python loop over k is fine (T is small), or jax.lax.scan(..., reverse=True).
+        """
         c = self.cfg
-        logp = self.log_prob(params, mb["obs"], mb["u"])
-        rho = jnp.exp(logp - mb["logp"])                                                # pi_theta / pi_old
-        A = (mb["adv"] - jnp.mean(mb["adv"])) / (jnp.std(mb["adv"]) + 1e-8)           # normalized advantage
-        l_clip = jnp.mean(jnp.minimum(rho * A, jnp.clip(rho, 1 - c.clip, 1 + c.clip) * A))
-        l_v = jnp.mean((self.value(params, mb["obs"]) - mb["target"]) ** 2)
-        entropy = jnp.sum(params["log_std"] + 0.5 * jnp.log(2 * jnp.pi * jnp.e))
-        info = {"clip_objective": l_clip, "value_loss": l_v, "approx_kl": jnp.mean(mb["logp"] - logp),
-                "std": jnp.mean(jnp.exp(params["log_std"]))}
-        return -l_clip + c.vf_coef * l_v - c.ent_coef * entropy, info                # minimize: ascent on L^CLIP
+        # TODO: write gae (see the docstring and the slide)
+        raise NotImplementedError("gae")
 
-    def _update(self, state, traj, last_v, key):
-        """GAE, then K epochs of minibatch Adam steps on the same data."""
+    def clip_objective(self, actor, mb):
+        """L^CLIP(theta) = mean_k min(rho_k A_k, clip(rho_k, 1 - eps, 1 + eps) A_k),
+                           rho_k = pi_theta(u_k|s_k) / pi_old(u_k|s_k).
+
+        mb: s (M, obs_dim), u (M, m), logp = log pi_old(u|s) (M,), A (M,) (already normalized).  -> scalar.
+        Use self.log_prob(actor, ...), and compute rho as exp(log pi_theta - log pi_old). eps = self.cfg.clip.
+        """
+        # TODO: write clip_objective (see the docstring and the slide)
+        raise NotImplementedError("clip_objective")
+
+    def improve(self, state, mb):
+        """theta <- theta + eta grad (L^CLIP + ent_coef entropy) (given). Normalizes A first (not on the slide)."""
         c = self.cfg
-        adv, target = self.gae(traj, last_v)
-        data = {"obs": traj["obs"], "u": traj["u"], "logp": traj["logp"], "adv": adv, "target": target}
-        data = tree_map(lambda x: x.reshape((-1,) + x.shape[2:]), data)                 # (T B, ...)
-        n = data["adv"].shape[0]
+        mb = {**mb, "A": (mb["A"] - jnp.mean(mb["A"])) / (jnp.std(mb["A"]) + 1e-8)}
+        entropy = lambda actor: jnp.sum(actor["log_std"] + 0.5 * jnp.log(2 * jnp.pi * jnp.e))
+        objective = lambda actor, mb: self.clip_objective(actor, mb) + c.ent_coef * entropy(actor)
+        kl = jnp.mean(mb["logp"] - self.log_prob(state["actor"], mb["s"], mb["u"]))      # for the log
+        actor, opt, value, _ = ascend(state["actor"], state["opt_actor"], objective, mb,
+                                      lr=c.lr, max_grad_norm=c.max_grad_norm)
+        return {**state, "actor": actor, "opt_actor": opt}, {"clip_objective": value, "approx_kl": kl}
+
+    def critic(self, state, mb):
+        """w <- w - eta grad (V_w(s_k) - Vhat_k)^2 (given)."""
+        c = self.cfg
+        loss = lambda critic, mb: jnp.mean((self.value(critic, mb["s"]) - mb["V_hat"]) ** 2)
+        critic, opt, value, _ = descend(state["critic"], state["opt_critic"], loss, mb,
+                                        lr=c.lr, max_grad_norm=c.max_grad_norm)
+        return {**state, "critic": critic, "opt_critic": opt}, value
+
+    # ---------------------------------------------------------------- one iteration, in the order of the slide
+
+    def _ppo_iteration(self, state, env_state, key):
+        c = self.cfg
+        k1, k2 = jax.random.split(key)
+        env_state, traj, last_v = self.collect(state, env_state, k1)                 # collect
+        A, V_hat = self.gae(traj, last_v)                                             # evaluate
+        data = {"s": traj["s"], "u": traj["u"], "logp": traj["logp"], "A": A, "V_hat": V_hat}
+        data = tree_map(lambda x: x.reshape((-1,) + x.shape[2:]), data)               # (T B, ...)
+        n = data["A"].shape[0]
         size = n // c.minibatches
 
-        def epoch(st, k):
+        def epoch(state, k):                                                          # K epochs
             idx = jax.random.permutation(k, n)[: size * c.minibatches].reshape(c.minibatches, size)
 
-            def minibatch(st, i):
+            def minibatch(state, i):
                 mb = tree_map(lambda x: x[i], data)
-                (_, info), g = jax.value_and_grad(self.loss, has_aux=True)(st["params"], mb)
-                params, opt = adam_step(st["params"], clip_by_global_norm(g, c.max_grad_norm), st["opt"],
-                                        c.lr, 0.999, 0.0)
-                return {"params": params, "opt": opt}, info
-            return jax.lax.scan(minibatch, st, idx)
+                state, info = self.improve(state, mb)                                 # improve
+                state, value_loss = self.critic(state, mb)                            # critic
+                return state, {**info, "value_loss": value_loss}
+            return jax.lax.scan(minibatch, state, idx)
 
-        state, infos = jax.lax.scan(epoch, state, jax.random.split(key, c.epochs))
-        return state, tree_map(lambda x: x[-1, -1], infos)
+        state, infos = jax.lax.scan(epoch, state, jax.random.split(k2, c.epochs))
+        info = {**tree_map(lambda x: x[-1, -1], infos), "std": jnp.mean(jnp.exp(state["actor"]["log_std"]))}
+        return state, env_state, {"r": traj["r"], "d": traj["d"]}, info               # discard the data

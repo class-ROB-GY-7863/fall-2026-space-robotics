@@ -16,8 +16,9 @@ import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 
+from common import buffer_add, buffer_init, buffer_sample
 from ppo import PPO, PPOConfig
-from sac import SAC, SACConfig, buffer_add, buffer_init, buffer_sample
+from sac import SAC, SACConfig
 from systems_rl import SYSTEMS, Landing1D, SystemEnv, lqr_policy, rollout
 
 # The only differences between SAC and FastSAC (see the table in sac.py).
@@ -34,12 +35,12 @@ GROUPS = {"sac": ["sac"], "fastsac": ["fastsac"], "ppo": ["ppo"], "both": ["sac"
 
 
 def make_train(agent, batch, updates):
-    """`updates` SAC updates, each on a new batch from the buffer, in one jitted call."""
+    """`updates` SAC updates (sac.SAC._sac_step), each on a new batch from the buffer, in one jitted call."""
     @jax.jit
     def train(state, buffer, size, key):
         def body(st, k):
             k1, k2 = jax.random.split(k)
-            return agent.update(st, buffer_sample(buffer, size, k1, batch), k2)
+            return agent.sac_step(st, buffer_sample(buffer, size, k1, batch), k2)
         state, infos = jax.lax.scan(body, state, jax.random.split(key, updates))
         return state, jax.tree_util.tree_map(lambda x: x[-1], infos)
     return train
@@ -107,7 +108,7 @@ def train_ppo(env, seed, steps=None):
     n, steps = p["n_envs"], steps or p["steps"]
     agent = PPO(PPOConfig(obs_dim=env.obs_dim, act_dim=env.act_dim, **p["cfg"]), env)
     T = agent.cfg.horizon
-    policy = lambda params: (lambda obs: agent.act(params, obs, jax.random.PRNGKey(0), deterministic=True))
+    policy = lambda actor: (lambda obs: agent.act(actor, obs, jax.random.PRNGKey(0), deterministic=True))
 
     key = jax.random.PRNGKey(seed)
     key, k1, k2 = jax.random.split(key, 3)
@@ -122,23 +123,22 @@ def train_ppo(env, seed, steps=None):
           f"{agent.cfg.minibatches} minibatches, {iters * n * T} steps")
 
     for it in range(iters):
-        key, kc, ku = jax.random.split(key, 3)
-        env_state, traj, last_v = agent.collect(state["params"], env_state, kc)      # collect
-        state, info = agent.update(state, traj, last_v, ku)                          # evaluate + improve
+        key, k = jax.random.split(key)
+        state, env_state, traj, info = agent.ppo_iteration(state, env_state, k)       # collect, evaluate, improve
         r, d = np.asarray(traj["r"]), np.asarray(traj["d"]) > 0.5
         for k in range(T):                                                            # episode returns, for the log
             ep_ret += r[k]
             done_returns += list(ep_ret[d[k]])
             ep_ret[d[k]] = 0.0
         if (it + 1) % log_every == 0 or it == iters - 1:
-            _, _, ev_return = rollout(env, policy(state["params"]))
+            _, _, ev_return = rollout(env, policy(state["actor"]))
             log["steps"].append((it + 1) * n * T)
             log["time"].append(time.time() - t0)
             log["train_return"].append(float(np.mean(done_returns[-100:])) if done_returns else np.nan)
             log["eval_return"].append(ev_return)
             print(f"  steps {(it + 1) * n * T:>8d}  time {log['time'][-1]:6.1f} s  train return {log['train_return'][-1]:8.2f}"
                   f"  eval return {ev_return:8.2f}  std {float(info['std']):.3f}  kl {float(info['approx_kl']):.4f}")
-    return log, rollout(env, policy(state["params"]))
+    return log, rollout(env, policy(state["actor"]))
 
 
 def main():
